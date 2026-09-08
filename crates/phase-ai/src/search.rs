@@ -3013,14 +3013,14 @@ fn score_existing_root_candidate(
     ) + candidate.penalty
 }
 
-/// Add only reducer-certified fetch-then-cast terminal value to a current root
-/// candidate.  The engine owns every clone and route budget; this layer keeps
-/// just `(root action, score)` proposals, so sampled determinizations cannot
-/// cache, resume, or leak a terminal state into real play.
+/// Value a reducer-certified fetch-then-cast endpoint with the common leaf
+/// evaluator. The engine certifies commitment; bounded AI quiescence estimates
+/// subsequent resolution without recertifying or retaining the simulated state.
+/// Only `(root action, score)` and the opaque prompt proposal survive scoring.
 fn inject_prospective_fetch_scores(
     state: &GameState,
     gated: &[crate::tactical_gate::GatedCandidate],
-    services: &PlannerServices<'_>,
+    services: &mut PlannerServices<'_>,
     proposal_session: Option<&Arc<AiSession>>,
 ) -> Vec<(GameAction, f64)> {
     let cast_bindings = hand_identity_bindings(state, services.ai_player);
@@ -3033,7 +3033,7 @@ fn inject_prospective_fetch_scores(
                 state,
                 &root.candidate,
                 &cast_bindings,
-                |terminal, _cast| services.evaluate_state(terminal),
+                |terminal, _cast| services.quiesced_leaf_eval(terminal),
             )?;
             proposals.push((root.candidate.action.clone(), prompt));
             Some((root.candidate.action.clone(), score))
@@ -3368,7 +3368,7 @@ fn score_candidates_core(
         let prospective_scores = inject_prospective_fetch_scores(
             state,
             &gated,
-            &services,
+            &mut services,
             deadline_override.is_none().then_some(session),
         );
         let ranked = rank_root_payment_candidates(
@@ -5729,8 +5729,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prospective_fetch_choice_survives_to_the_real_search_prompt() {
+    struct FetchFixture {
+        runner: GameRunner,
+        misty: ObjectId,
+        forest: ObjectId,
+        island: ObjectId,
+        phantom: ObjectId,
+    }
+
+    fn fetch_fixture(library_padding: usize) -> FetchFixture {
         let db = integration_card_db();
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
@@ -5749,8 +5756,31 @@ mod tests {
         for _ in 0..10 {
             scenario.add_real_card(P1, "Mountain", Zone::Library, &db);
         }
+        for player in [P0, P1] {
+            for _ in 0..library_padding {
+                scenario.add_card_to_library_top(player, "Library placeholder");
+            }
+        }
         let mut runner = scenario.build();
         rehydrate_game_from_card_db(runner.state_mut(), &db);
+        FetchFixture {
+            runner,
+            misty,
+            forest,
+            island,
+            phantom,
+        }
+    }
+
+    #[test]
+    fn prospective_fetch_choice_survives_to_the_real_search_prompt() {
+        let FetchFixture {
+            mut runner,
+            misty,
+            forest,
+            island,
+            phantom,
+        } = fetch_fixture(0);
         let config = create_config(AiDifficulty::Medium, Platform::Native);
         let session = AiSession::arc_from_game(runner.state());
         let mut rng = SmallRng::seed_from_u64(17);
@@ -5825,6 +5855,123 @@ mod tests {
             .act(cast)
             .expect("ordinary cast reducer commits Phantom Monster");
         assert_eq!(runner.state().objects[&phantom].zone, Zone::Stack);
+    }
+
+    #[test]
+    fn prospective_fetch_witness_uses_the_common_leaf_boundary() {
+        let FetchFixture {
+            runner,
+            misty,
+            phantom,
+            ..
+        } = fetch_fixture(8);
+        let state = runner.state();
+        let config = create_config(AiDifficulty::Medium, Platform::Native);
+        let policies = PolicyRegistry::default();
+        let mut services = PlannerServices::with_deadline(
+            P0,
+            &config,
+            &policies,
+            crate::context::AiContext::empty(&config.weights),
+            Some(engine::util::Deadline::none()),
+        );
+        let decision = build_decision_context(state);
+        let gated = crate::tactical_gate::gate_candidates(
+            state,
+            &decision,
+            decision.candidates.clone(),
+            P0,
+            &config,
+            &services.context,
+        );
+        let root = gated.iter().find(|g| matches!(
+            g.candidate.action, GameAction::ActivateAbility { source_id, .. } if source_id == misty
+        )).expect("the engine-issued fetch must survive root admission");
+        let bindings = hand_identity_bindings(state, P0);
+        let (_, expected) =
+            certify_fetch_then_cast(state, &root.candidate, &bindings, |terminal, _| {
+                assert_eq!(terminal.objects[&phantom].zone, Zone::Stack);
+                assert_eq!(terminal.objects[&misty].zone, Zone::Graveyard);
+                assert_eq!(terminal.players[0].life, state.players[0].life - 1);
+                assert!(terminal.players[0].mana_pool.mana.is_empty());
+                // Independently replay this fixture's forced reducer actions;
+                // do not use the planner's quiescence to produce the expected state.
+                let mut calibrated = terminal.clone();
+                let mut applications = 0;
+                while applications < 20 {
+                    assert!(!matches!(calibrated.waiting_for, WaitingFor::GameOver { .. }));
+                    let issued = build_decision_context(&calibrated);
+                    if issued.candidates.is_empty() { break; }
+                    let action = if issued.candidates.iter().all(|c| matches!(c.action, GameAction::PassPriority)) {
+                        GameAction::PassPriority
+                    } else {
+                        match &calibrated.waiting_for {
+                            WaitingFor::DeclareAttackers { valid_attacker_ids, .. } => {
+                                assert!(valid_attacker_ids.is_empty(), "combat must be forced empty in this calibration");
+                                assert_eq!(issued.candidates.len(), 1);
+                                let candidate = &issued.candidates[0];
+                                assert!(matches!(&candidate.action, GameAction::DeclareAttackers { attacks, .. } if attacks.is_empty()));
+                                candidate.action.clone()
+                            }
+                            WaitingFor::Priority { .. } => {
+                                assert!(!issued.candidates.iter().any(|c| matches!(c.action, GameAction::PlayLand { .. })),
+                                    "an automatic land-drop decision would need a separate calibration");
+                                break;
+                            }
+                            other => panic!("unexpected calibration decision: {other:?}"),
+                        }
+                    };
+                    engine::game::engine::apply_as_current_for_simulation(&mut calibrated, action)
+                        .expect("issued forced action must apply with the engine's actor and owner");
+                    applications += 1;
+                }
+                assert!(applications > 0);
+                // CR 608.3a: the committed creature enters on resolution.
+                assert_eq!(calibrated.objects[&phantom].zone, Zone::Battlefield);
+                assert_eq!(calibrated.objects[&misty].zone, Zone::Graveyard);
+                assert_eq!(calibrated.players.iter().map(|p| p.life).collect::<Vec<_>>(), vec![19, 20]);
+                assert!(calibrated.players.iter().all(|p| !p.is_eliminated && !p.library.is_empty()));
+                assert!(calibrated.stack.is_empty());
+                assert!(!matches!(
+                    calibrated.waiting_for,
+                    WaitingFor::GameOver { .. }
+                ));
+                eprintln!("[FETCH-CALIBRATION] applications={applications}, turn={}, phase={:?}, waiting={:?}",
+                    calibrated.turn_number, calibrated.phase, calibrated.waiting_for);
+                let mut calibrated_value = services.evaluate_for_planner(&calibrated);
+                calibrated_value.value = services.evaluate_state(&calibrated);
+                let expected = services.reduce_utility(&calibrated, &calibrated_value);
+                let immediate = services.evaluate_state(terminal);
+                let leaf = services.quiesced_leaf_eval(terminal);
+                assert_eq!(leaf, expected);
+                assert!(
+                    leaf > immediate,
+                    "the committed-stack value must omit a real continuation benefit"
+                );
+                expected
+            })
+            .expect("the fetch must certify a paid cast");
+        let scores = inject_prospective_fetch_scores(state, &gated, &mut services, None);
+        assert_eq!(scores, vec![(root.candidate.action.clone(), expected)]);
+
+        let mut expired = PlannerServices::with_deadline(
+            P0,
+            &config,
+            &policies,
+            crate::context::AiContext::empty(&config.weights),
+            Some(engine::util::Deadline::after(0)),
+        );
+        assert!(expired.deadline.expired());
+        let (_, immediate) =
+            certify_fetch_then_cast(state, &root.candidate, &bindings, |terminal, _| {
+                let mut value = expired.evaluate_for_planner(terminal);
+                value.value = expired.evaluate_state(terminal);
+                expired.reduce_utility(terminal, &value)
+            })
+            .expect("the certificate remains independently bounded");
+        assert_ne!(immediate, expected);
+        let scores = inject_prospective_fetch_scores(state, &gated, &mut expired, None);
+        assert_eq!(scores, vec![(root.candidate.action.clone(), immediate)]);
     }
 
     #[test]
@@ -6784,61 +6931,144 @@ mod tests {
             .expect("the reducer must issue the test spell root cast")
     }
 
-    /// Drive the AI through a real cast of Self-Destruct where the opponent has
-    /// BOTH a big body the 2/2 source cannot kill (a non-lethal waste) and a
-    /// small body it CAN kill (a clean lethal kill). The tactical target
-    /// selection must pick the lethal small body over the survivable big one.
+    struct SelfDestructFixture {
+        runner: GameRunner,
+        spell: ObjectId,
+        source: ObjectId,
+        survivor: ObjectId,
+        lethal: [ObjectId; 2],
+    }
+
+    fn self_destruct_recipient_fixture() -> SelfDestructFixture {
+        let db = integration_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let lands = [
+            scenario.add_basic_land(P0, ManaColor::Red),
+            scenario.add_basic_land(P0, ManaColor::Red),
+        ];
+        scenario.with_mana_pool(
+            P0,
+            lands
+                .iter()
+                .map(|&land| ManaUnit::new(ManaType::Red, land, false, Vec::new()))
+                .collect(),
+        );
+        let spell = scenario.add_real_card(P0, "Self-Destruct", Zone::Hand, &db);
+        let source = scenario.add_creature(P0, "Source", 2, 2).id();
+        let survivor = scenario.add_creature(P1, "Surviving recipient", 3, 3).id();
+        let lethal = [
+            scenario.add_creature(P1, "Lethal recipient A", 0, 1).id(),
+            scenario.add_creature(P1, "Lethal recipient B", 0, 1).id(),
+        ];
+        for player in [P0, P1] {
+            scenario.with_library_top(player, &["Library placeholder"; 8]);
+        }
+        let mut runner = scenario.build();
+        rehydrate_game_from_card_db(runner.state_mut(), &db);
+        for land in lands {
+            runner.state_mut().objects.get_mut(&land).unwrap().tapped = true;
+        }
+        // Verified MTGJSON text and printed cost: this is the actual instant,
+        // not the former synthetic one-generic sorcery bearing the same name.
+        let card = &runner.state().objects[&spell];
+        assert_eq!(
+            card.mana_cost,
+            ManaCost::Cost {
+                generic: 1,
+                shards: vec![ManaCostShard::Red]
+            }
+        );
+        assert!(card.card_types.core_types.contains(&CoreType::Instant));
+        SelfDestructFixture {
+            runner,
+            spell,
+            source,
+            survivor,
+            lethal,
+        }
+    }
+
+    #[test]
+    fn self_destruct_holds_a_calibrated_unfavorable_exchange() {
+        let SelfDestructFixture {
+            runner,
+            spell,
+            source,
+            survivor,
+            lethal,
+        } = self_destruct_recipient_fixture();
+        let mut calibration = GameRunner::from_state(runner.state().clone());
+        let outcome = calibration
+            .cast(spell)
+            .target_objects(&[source, lethal[0]])
+            .resolve();
+        // CR 704.5g: both the 2/2 source and the chosen 0/1 take lethal damage.
+        outcome.assert_zone(&[spell, source, lethal[0]], Zone::Graveyard);
+        outcome.assert_zone(&[survivor, lethal[1]], Zone::Battlefield);
+        outcome.assert_life_delta(P0, 0);
+        outcome.assert_life_delta(P1, 0);
+        assert!(outcome.state().players[0].mana_pool.mana.is_empty());
+        assert!(!matches!(
+            outcome.state().waiting_for,
+            WaitingFor::GameOver { .. }
+        ));
+        let config = create_config(AiDifficulty::VeryHard, Platform::Native).into_measurement(7);
+        let action = choose_action(runner.state(), P0, &config, &mut SmallRng::seed_from_u64(7));
+        assert_eq!(
+            action,
+            Some(GameAction::PassPriority),
+            "do not spend a card and a 2/2 to remove a vanilla 0/1"
+        );
+        assert_eq!(runner.state().objects[&spell].zone, Zone::Hand);
+    }
+
+    /// Once a cast has been announced, choose the lethal recipient and resolve
+    /// the actual exchange. Root willingness to take that exchange is separate.
     #[test]
     fn self_destruct_target_selection_prefers_lethal_over_nonlethal_body() {
-        use engine::parser::oracle::parse_oracle_text;
-
-        let mut state = make_state();
-        add_mana(&mut state, P0, ManaType::Red, 1);
-        let spell = add_spell_to_hand(&mut state, P0, "Self-Destruct", 1);
-        let parsed = parse_oracle_text(
-            SELF_DESTRUCT_ORACLE,
-            "Self-Destruct",
-            &[],
-            &["Instant".to_string()],
-            &[],
-        );
-        *Arc::make_mut(&mut state.objects.get_mut(&spell).unwrap().abilities) = parsed.abilities;
-
-        // The AI's damage source: a 2/2 Bird token (deals X = power = 2).
-        let bird = add_creature(&mut state, P0, 2, 2);
-        // Opponent's board:
-        // a 3/3 Cloud of Darkness the 2 damage cannot kill ...
-        let cloud = add_creature(&mut state, P1, 3, 3);
-        // ... and lethal 0/1 Wizards the 2 damage destroys outright.
-        let wizard_a = add_creature(&mut state, P1, 0, 1);
-        let wizard_b = add_creature(&mut state, P1, 0, 1);
-
-        let config = create_config(AiDifficulty::VeryHard, Platform::Native);
+        let SelfDestructFixture {
+            mut runner,
+            spell,
+            source,
+            survivor,
+            lethal,
+        } = self_destruct_recipient_fixture();
+        let cast = root_cast_candidate(runner.state(), spell);
+        runner
+            .act(cast.action)
+            .expect("issued cast must enter the engine pipeline");
+        let config = create_config(AiDifficulty::VeryHard, Platform::Native).into_measurement(7);
         let mut rng = SmallRng::seed_from_u64(7);
-
-        // Drive the AI through the full decision sequence (cast → source target
-        // → recipient target), exactly as the game loop replays candidate
-        // actions, and record every object it picks as a ChooseTarget target.
-        let mut picked: Vec<ObjectId> = Vec::new();
+        let mut picked = Vec::new();
         for _ in 0..20 {
-            let Some(action) = choose_action(&state, P0, &config, &mut rng) else {
+            if runner.state().objects[&spell].zone == Zone::Stack {
                 break;
-            };
+            }
+            let action = choose_action(runner.state(), P0, &config, &mut rng)
+                .expect("a committed target decision must have an AI continuation");
             if let GameAction::ChooseTarget {
                 target: Some(TargetRef::Object(id)),
             } = &action
             {
                 picked.push(*id);
             }
-            if engine::game::engine::apply_as_current(&mut state, action).is_err() {
-                break;
-            }
+            runner
+                .act(action)
+                .expect("selected continuation must apply");
         }
-
-        assert!(
-            picked.contains(&wizard_a) || picked.contains(&wizard_b),
-            "the AI must pick a lethal 0/1 Wizard as the Self-Destruct recipient (got picked targets {picked:?}, bird={bird:?} cloud={cloud:?})"
-        );
+        let victim = lethal
+            .into_iter()
+            .find(|id| picked.contains(id))
+            .expect("the AI must pick a lethal 0/1 instead of the surviving 3/3");
+        assert_eq!(runner.state().objects[&spell].zone, Zone::Stack);
+        runner.resolve_top();
+        for id in [spell, source, victim] {
+            assert_eq!(runner.state().objects[&id].zone, Zone::Graveyard);
+        }
+        assert_eq!(runner.state().objects[&survivor].zone, Zone::Battlefield);
+        assert!(runner.state().players[0].mana_pool.mana.is_empty());
+        assert!(runner.state().stack.is_empty());
     }
 
     #[test]

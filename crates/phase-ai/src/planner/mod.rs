@@ -310,6 +310,7 @@ pub fn quick_state_hash(state: &GameState) -> u64 {
     // Hashing the full library every node would dominate the hash cost.
     for player in &state.players {
         player.life.hash(&mut hasher);
+        player.is_eliminated.hash(&mut hasher);
         player.energy.hash(&mut hasher);
         player.hand.len().hash(&mut hasher);
         for &id in &player.hand {
@@ -1217,13 +1218,20 @@ impl<'a> PlannerServices<'a> {
 
     /// Evaluate a leaf state for utility with quiescence.
     pub fn quiesced_leaf_eval(&mut self, state: &GameState) -> f64 {
-        if state.stack.is_empty() || self.deadline.expired() {
-            let value = self.evaluate_for_planner(state);
-            return self.reduce_utility(state, &value);
-        }
-        let quiesced = self.quiesce(state);
-        let value = self.evaluate_for_planner(&quiesced);
-        self.reduce_utility(&quiesced, &value)
+        let quiesced;
+        let leaf = if state.stack.is_empty() || self.deadline.expired() {
+            state
+        } else {
+            quiesced = self.quiesce(state);
+            &quiesced
+        };
+        // Preserve the complete strategic evaluation and its cache at every
+        // frontier. Multiplayer utility is composed once, on that same state.
+        let value = ValueEstimate {
+            value: self.evaluate_state_cached(leaf),
+            intent: strategic_intent(leaf, self.ai_player),
+        };
+        self.reduce_utility(leaf, &value)
     }
 
     pub fn tactical_score(
@@ -1299,7 +1307,12 @@ impl<'a> PlannerServices<'a> {
         // (`apply_candidate` → None), mirroring the beam path. This removes one
         // clone-and-apply-per-candidate probe (`state_clone_for_legality`).
         let ctx = self.build_decision_context(state);
-        let candidates = prepare_payment_candidates(state, ctx.candidates.clone());
+        let candidates: Vec<_> = prepare_payment_candidates(state, ctx.candidates.clone())
+            .into_iter()
+            .filter(|prepared| {
+                crate::tactical_gate::is_strategic_action(&prepared.candidate.action)
+            })
+            .collect();
         let scoring_player = state.waiting_for.acting_player().unwrap_or(self.ai_player);
         let mut priors = self.policy_priors(
             state,
@@ -1324,9 +1337,15 @@ impl<'a> PlannerServices<'a> {
 
     pub fn utility_vector(&self, state: &GameState, value: &ValueEstimate) -> UtilityVector {
         let opponents = players::opponents(state, self.ai_player);
-        let elimination_bonus = opponents
+        // CR 102.2 / CR 102.3: preserve the engine's opponent/team relation.
+        // The living-opponent query above cannot count departures. Use actual
+        // elimination status, including departures at positive life.
+        let elimination_bonus = state
+            .players
             .iter()
-            .filter(|&&opp| state.players[opp.0 as usize].life <= 0)
+            .filter(|player| {
+                player.is_eliminated && players::is_opponent(state, self.ai_player, player.id)
+            })
             .count() as f64
             * 25.0;
         let opponent_pressures: Vec<f64> = opponents
@@ -1426,7 +1445,7 @@ impl BeamContinuationPlanner {
             return services.rollout_estimate(state, self.rollout_depth);
         }
         if budget.exhausted() || matches!(state.waiting_for, WaitingFor::GameOver { .. }) {
-            return services.evaluate_state_quiesced(state);
+            return services.quiesced_leaf_eval(state);
         }
 
         let key = transposition_key(state);
@@ -1446,9 +1465,14 @@ impl BeamContinuationPlanner {
         // path (planner_evaluation → sample_backfilled_continuations) applies the
         // same skip: illegal candidates are dropped when apply_candidate returns
         // None during backfill sampling, not by an upfront clone-per-candidate probe.
-        let candidates = prepare_payment_candidates(state, ctx.candidates.clone());
+        let candidates: Vec<_> = prepare_payment_candidates(state, ctx.candidates.clone())
+            .into_iter()
+            .filter(|prepared| {
+                crate::tactical_gate::is_strategic_action(&prepared.candidate.action)
+            })
+            .collect();
         if candidates.is_empty() {
-            return services.evaluate_state_quiesced(state);
+            return services.quiesced_leaf_eval(state);
         }
 
         let node_player = state.waiting_for.acting_player();
@@ -1517,7 +1541,7 @@ impl BeamContinuationPlanner {
         }
 
         let result = if best.is_infinite() {
-            services.evaluate_state_quiesced(state)
+            services.quiesced_leaf_eval(state)
         } else {
             best
         };
@@ -1540,7 +1564,7 @@ impl ContinuationPlanner for BeamContinuationPlanner {
         budget: &mut SearchBudget,
     ) -> f64 {
         if self.depth == 0 {
-            services.evaluate_state_quiesced(state)
+            services.quiesced_leaf_eval(state)
         } else {
             // Ply-from-root starts at 0 for the rung root: a killer recorded at
             // ply 1 of one rung is reused at ply 1 of the next (chess convention).
@@ -1629,6 +1653,206 @@ mod tests {
             player: PlayerId(0),
         };
         state
+    }
+
+    #[test]
+    fn elimination_utility_counts_departed_enemies_not_teammates_or_zero_life() {
+        use engine::types::format::FormatConfig;
+        let base = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let evaluator = PlayerId(0);
+        let teammate = players::teammates(&base, evaluator)[0];
+        let enemy = players::opponents(&base, evaluator)[0];
+        let config =
+            crate::config::create_config_for_players(AiDifficulty::Medium, Platform::Native, 4)
+                .into_measurement(42);
+        let policies = PolicyRegistry::default();
+        let services = PlannerServices::new_default(evaluator, &config, &policies);
+        let value = ValueEstimate {
+            value: 0.0,
+            intent: StrategicIntent::Develop,
+        };
+        assert_eq!(
+            services.utility_vector(&base, &value).elimination_bonus,
+            0.0
+        );
+        for (departed, expected) in [(evaluator, 0.0), (teammate, 0.0), (enemy, 25.0)] {
+            let mut state = base.clone();
+            state.players[departed.0 as usize].is_eliminated = true;
+            assert!(state.players[departed.0 as usize].life > 0);
+            assert_eq!(
+                services.utility_vector(&state, &value).elimination_bonus,
+                expected
+            );
+        }
+        let mut zero_life = base;
+        zero_life.players[enemy.0 as usize].life = 0;
+        assert!(!zero_life.players[enemy.0 as usize].is_eliminated);
+        assert_eq!(
+            services
+                .utility_vector(&zero_life, &value)
+                .elimination_bonus,
+            0.0
+        );
+    }
+
+    #[test]
+    fn elimination_status_distinguishes_evaluation_and_transposition_keys() {
+        let live = make_state();
+        let mut departed = live.clone();
+        departed.players[1].is_eliminated = true;
+        assert_eq!(quick_state_hash(&live), quick_state_hash(&live.clone()));
+        assert_ne!(quick_state_hash(&live), quick_state_hash(&departed));
+        assert_ne!(transposition_key(&live), transposition_key(&departed));
+    }
+
+    #[test]
+    fn beam_excludes_cancellation_without_rollout_filtering() {
+        use engine::game::scenario::GameScenario;
+        use engine::types::format::FormatConfig;
+        use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
+        let player = PlayerId(0);
+        let mut scenario = GameScenario::new_with_format(FormatConfig::commander(), 4, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        for seat in 0..4 {
+            scenario.with_library_top(PlayerId(seat), &["Library placeholder"; 8]);
+        }
+        let mountain = scenario.add_basic_land(player, ManaColor::Red);
+        scenario.with_mana_pool(
+            player,
+            vec![ManaUnit::new(ManaType::Red, mountain, false, Vec::new())],
+        );
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(
+                player,
+                "Shock",
+                true,
+                "Shock deals 2 damage to any target.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 0,
+            })
+            .id();
+        let mut runner = scenario.build();
+        runner
+            .state_mut()
+            .objects
+            .get_mut(&mountain)
+            .unwrap()
+            .tapped = true;
+        runner.state_mut().waiting_for = WaitingFor::Priority { player };
+        let initial = build_decision_context(runner.state());
+        let cast = initial.candidates.iter().find(|candidate| matches!(candidate.action, GameAction::CastSpell { object_id, .. } if object_id == spell)).unwrap();
+        runner.act(cast.action.clone()).unwrap();
+        let state = runner.state();
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::TargetSelection { .. }
+        ));
+        let raw = build_decision_context(state);
+        assert!(raw
+            .candidates
+            .iter()
+            .any(|candidate| matches!(candidate.action, GameAction::CancelCast)));
+        let targets: Vec<_> = raw
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                matches!(
+                    candidate.action,
+                    GameAction::ChooseTarget { target: Some(_) }
+                )
+            })
+            .collect();
+        assert_eq!(
+            targets.len(),
+            4,
+            "all four players must be real target alternatives"
+        );
+        for candidate in &raw.candidates {
+            assert!(
+                apply_candidate(state, candidate).is_some(),
+                "every counted successor must apply"
+            );
+        }
+        let mut config =
+            crate::config::create_config_for_players(AiDifficulty::Medium, Platform::Native, 4)
+                .into_measurement(42);
+        config.search.max_branching = raw.candidates.len() as u32;
+        let policies = PolicyRegistry::default();
+        let mut services = PlannerServices::new_default(player, &config, &policies);
+        let mut planner = BeamContinuationPlanner {
+            depth: 1,
+            rollout_depth: 0,
+        };
+        let mut budget = SearchBudget::with_deadline(64, engine::util::Deadline::none());
+        let value = planner.evaluate_after_action(state, &mut services, &mut budget);
+        assert!(value.is_finite());
+        assert_eq!(budget.nodes_evaluated, 1 + targets.len() as u32,
+            "beam must visit its root and each legal target, never the cancellation edge; rollout depth zero cannot hide a beam regression");
+    }
+
+    #[test]
+    fn beam_leaf_exits_preserve_multiplayer_utility() {
+        use engine::types::format::FormatConfig;
+        let player = PlayerId(0);
+        let mut live = GameState::new(FormatConfig::commander(), 4, 42);
+        live.waiting_for = WaitingFor::Priority { player };
+        // A real hand resource makes the separate strategic card-advantage
+        // contribution nonzero; an empty board cannot detect its omission.
+        create_object(
+            &mut live,
+            CardId(1),
+            player,
+            "Hand resource".to_string(),
+            Zone::Hand,
+        );
+        let mut departed = live.clone();
+        departed.players[1].is_eliminated = true;
+        let mut won = departed.clone();
+        for opponent in won.players.iter_mut().skip(1) {
+            opponent.is_eliminated = true;
+        }
+        // CR 104.2a: only the evaluator remains in this terminal fixture.
+        won.waiting_for = WaitingFor::GameOver {
+            winner: Some(player),
+        };
+        let config =
+            crate::config::create_config_for_players(AiDifficulty::Medium, Platform::Native, 4)
+                .into_measurement(42);
+        let policies = PolicyRegistry::default();
+        let mut expected_values = Vec::new();
+        for state in [&live, &departed, &won] {
+            let mut reference = PlannerServices::new_default(player, &config, &policies);
+            let mut value = reference.evaluate_for_planner(state);
+            let full_value = reference.evaluate_state(state);
+            if !matches!(state.waiting_for, WaitingFor::GameOver { .. }) {
+                assert_ne!(
+                    full_value, value.value,
+                    "fixture must distinguish full strategic and pure tactical evaluation"
+                );
+            }
+            value.value = full_value;
+            let expected = reference.reduce_utility(state, &value);
+            assert_eq!(reference.quiesced_leaf_eval(state), expected);
+            assert_eq!(reference.rollout_estimate(state, 0), expected);
+            expected_values.push(expected);
+            for (depth, nodes) in [(0, 64), (1, 0)] {
+                let mut services = PlannerServices::new_default(player, &config, &policies);
+                let mut planner = BeamContinuationPlanner {
+                    depth,
+                    rollout_depth: 0,
+                };
+                let mut budget = SearchBudget::with_deadline(nodes, engine::util::Deadline::none());
+                assert_eq!(
+                    planner.evaluate_after_action(state, &mut services, &mut budget),
+                    expected,
+                    "depth-zero and exhausted-budget leaves must retain the same utility"
+                );
+            }
+        }
+        assert!(expected_values[1] - expected_values[0] >= 25.0);
+        assert!(expected_values[2] > expected_values[1]);
     }
 
     #[test]

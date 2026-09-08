@@ -2447,3 +2447,266 @@ fn ai_tax_decision_counts_a_tapped_sick_tapless_mana_source() {
         "another legal mana source remains after paying the tax"
     );
 }
+
+/// Predeclared in POD-Lab docs/qualification-witnesses-2026-09-06.md before any
+/// execution. This is one isolated lethal opportunity, not whole-deck fitness.
+fn podlab_elimination_witness(difficulty: AiDifficulty, arm_index: usize) {
+    use engine::types::format::FormatConfig;
+    use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaUnit};
+    use engine::types::zones::Zone;
+    use phase_ai::config::create_config_for_players;
+
+    const SEED: u64 = 20_260_906;
+    // Verbatim MTGJSON AtomicCards (5.3.0+20260905, meta.date 2026-09-05),
+    // verified in POD-Lab's source-20260905/mtgjson/AtomicCards.json.
+    // Both cards are Instants costing {R}.
+    const ARMS: [(&str, &str, i32); 2] = [
+        (
+            "Lightning Bolt",
+            "Lightning Bolt deals 3 damage to any target.",
+            3,
+        ),
+        ("Shock", "Shock deals 2 damage to any target.", 2),
+    ];
+
+    fn board(name: &str, oracle: &str) -> (GameRunner, ObjectId) {
+        let mut scenario = GameScenario::new_with_format(FormatConfig::commander(), 4, SEED);
+        scenario.at_phase(Phase::PreCombatMain);
+        for player in [P0, P1, PlayerId(2), PlayerId(3)] {
+            scenario.with_life(player, if player == P1 { 3 } else { 40 });
+            // Count-only placeholders prevent empty-library search wins/losses.
+            scenario.with_library_top(player, &["Library placeholder"; 8]);
+        }
+        let mountain = scenario.add_basic_land(P0, ManaColor::Red);
+        scenario.with_mana_pool(
+            P0,
+            vec![ManaUnit::new(ManaType::Red, mountain, false, Vec::new())],
+        );
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, name, true, oracle)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Red],
+                generic: 0,
+            })
+            .id();
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = P0;
+        state.priority_player = P0;
+        state.waiting_for = WaitingFor::Priority { player: P0 };
+        // The one floating red was produced already; no second mana is available.
+        state.objects.get_mut(&mountain).unwrap().tapped = true;
+        (runner, spell)
+    }
+
+    let config = create_config_for_players(difficulty, Platform::Native, 4).into_measurement(SEED);
+    let (name, oracle, damage) = ARMS[arm_index];
+    let (mut runner, spell) = board(name, oracle);
+
+    // Nonvacuous mechanical calibration on a clone, before AI behavior:
+    // Oracle parsing, real {R} payment, target intent, and engine resolution.
+    let mut calibration = GameRunner::from_state(runner.state().clone());
+    let outcome = calibration.cast(spell).target_player(P1).resolve();
+    // CR 120.3a: damage without infect causes that much life loss.
+    outcome.assert_life_delta(P1, -damage);
+    outcome.assert_zone(&[spell], Zone::Graveyard);
+    assert!(outcome.state().players[0].mana_pool.mana.is_empty());
+    // CR 704.5a: zero life loses; Shock leaves the opponent alive at one.
+    assert_eq!(outcome.state().players[1].life, 3 - damage);
+    assert_eq!(outcome.state().players[1].is_eliminated, damage == 3);
+
+    if matches!(difficulty, AiDifficulty::Medium) {
+        let mut pending = GameRunner::from_state(runner.state().clone());
+        let contract = engine::ai_support::AiDecisionContract::issue(pending.state(), P0);
+        let cast = contract.candidates.iter().find(|candidate| {
+            matches!(&candidate.action, GameAction::CastSpell { object_id, .. } if *object_id == spell)
+        }).expect("calibrated cast is issued").action.clone();
+        pending
+            .act(cast)
+            .expect("issued cast enters the engine pipeline");
+        let policies = phase_ai::policies::PolicyRegistry::default();
+        let mut services = phase_ai::planner::PlannerServices::new_default(P0, &config, &policies);
+        let interior = services.planner_evaluation(pending.state());
+        let interior_cancel = interior
+            .priors
+            .iter()
+            .find(|prior| matches!(prior.candidate.action, GameAction::CancelCast));
+        let value = services.evaluate_for_planner(outcome.state());
+        let utility = services.utility_vector(outcome.state(), &value);
+        assert!(
+            interior_cancel.is_none(),
+            "mechanical recovery must not be a planned action"
+        );
+        assert!(
+            interior.priors.iter().any(|prior| matches!(
+                prior.candidate.action,
+                GameAction::ChooseTarget { target: Some(_) }
+            )),
+            "a real target continuation must remain"
+        );
+        let raw = engine::ai_support::build_decision_context(pending.state());
+        let recovery = raw
+            .candidates
+            .iter()
+            .find(|candidate| matches!(candidate.action, GameAction::CancelCast))
+            .expect("engine recovery remains available outside strategic admission");
+        let recovered = phase_ai::planner::apply_candidate(pending.state(), recovery)
+            .expect("mechanical recovery still applies");
+        assert_eq!(recovered.objects[&spell].zone, Zone::Hand);
+        assert!(recovered.stack.is_empty());
+        assert_eq!(
+            utility.elimination_bonus,
+            if damage == 3 { 25.0 } else { 0.0 }
+        );
+    }
+
+    let contract = engine::ai_support::AiDecisionContract::issue(runner.state(), P0);
+    assert!(
+        contract.candidates.iter().any(|candidate| matches!(
+            &candidate.action,
+            GameAction::CastSpell { object_id, .. } if *object_id == spell
+        )),
+        "each difficulty must start with the calibrated spell available"
+    );
+
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    let mut actions = Vec::new();
+    let mut events = Vec::new();
+    let mut engaged = false;
+    for _ in 0..32 {
+        if engaged
+            && runner.state().objects[&spell].zone == Zone::Graveyard
+            && runner.state().stack.is_empty()
+        {
+            break;
+        }
+        let action = match &runner.state().waiting_for {
+            // CR 117.4: the other seats have no responses; successive
+            // passes let the actual engine resolve the committed spell.
+            WaitingFor::Priority { player } if *player != P0 => GameAction::PassPriority,
+            _ => {
+                let action = choose_action(runner.state(), P0, &config, &mut rng)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{difficulty:?}/{name}: no AI action; actions={actions:?}, waiting={:?}",
+                                    runner.state().waiting_for
+                                )
+                            });
+                let contract = engine::ai_support::AiDecisionContract::issue(runner.state(), P0);
+                assert!(
+                    contract.contains_action(runner.state(), &action),
+                    "{difficulty:?}/{name}: AI action outside issued contract: {action:?}"
+                );
+                action
+            }
+        };
+        // Only the control may terminate by holding its spell at P0's
+        // priority window. Bolt retains the registered 32-action bound;
+        // an opponent's pass must never terminate either arm early.
+        let held = damage == 2
+            && !engaged
+            && matches!(&runner.state().waiting_for,
+                        WaitingFor::Priority { player } if *player == P0)
+            && matches!(action, GameAction::PassPriority);
+        if matches!(&action, GameAction::CastSpell { object_id, .. } if *object_id == spell) {
+            engaged = true;
+        }
+        actions.push(action.clone());
+        let result = runner.act(action).unwrap_or_else(|error| {
+            panic!("{difficulty:?}/{name}: engine rejected action: {error:?}; actions={actions:?}")
+        });
+        events.extend(result.events);
+        if held {
+            break;
+        }
+    }
+
+    let state = runner.state();
+    let life: Vec<_> = state.players.iter().map(|p| p.life).collect();
+    let eliminated: Vec<_> = state.players.iter().map(|p| p.is_eliminated).collect();
+    let diagnostic = format!(
+                "{difficulty:?}/{name}: actions={actions:?}, waiting={:?}, life={life:?}, eliminated={eliminated:?}",
+                state.waiting_for
+            );
+    if damage == 3 {
+        assert!(
+            engaged,
+            "Bolt must engage the exposed lethal opportunity; {diagnostic}"
+        );
+        // CR 120.3a + CR 704.5a: the selected and resolved Bolt eliminates P1.
+        assert_eq!(life, vec![40, 0, 40, 40], "{diagnostic}");
+        assert_eq!(eliminated, vec![false, true, false, false], "{diagnostic}");
+    } else {
+        // Shock may rationally be held. Its calibrated cast above proves
+        // the nonlethal control even when the pilot does not engage it.
+        assert_eq!(eliminated, vec![false; 4], "{diagnostic}");
+        assert_eq!(life[0], 40, "the pilot must not burn itself; {diagnostic}");
+        let opponent_life_lost = (3 - life[1]) + (40 - life[2]) + (40 - life[3]);
+        assert_eq!(
+            opponent_life_lost,
+            if engaged { 2 } else { 0 },
+            "{diagnostic}"
+        );
+    }
+    if engaged {
+        assert!(
+            events.iter().any(|event| matches!(event,
+                    GameEvent::SpellCast { object_id, controller, .. }
+                        if *object_id == spell && *controller == P0)),
+            "cast must commit; {diagnostic}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(event,
+                    GameEvent::DamageDealt { source_id, amount, is_combat: false, .. }
+                        if *source_id == spell && *amount == damage as u32)),
+            "spell must deal its damage; {diagnostic}"
+        );
+        assert_eq!(
+            state.objects[&spell].zone,
+            Zone::Graveyard,
+            "spell must finish resolving; {diagnostic}"
+        );
+        assert!(state.stack.is_empty(), "{diagnostic}");
+        assert!(
+            state.players[0].mana_pool.mana.is_empty(),
+            "the printed {{R}} must be paid; {diagnostic}"
+        );
+    } else {
+        assert_eq!(state.objects[&spell].zone, Zone::Hand, "{diagnostic}");
+    }
+    // CR 104.2a: live opponents remain, so this is elimination, not a game win.
+    assert!(
+        !matches!(state.waiting_for, WaitingFor::GameOver { .. }),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn podlab_probe_medium_bolt() {
+    podlab_elimination_witness(AiDifficulty::Medium, 0);
+}
+
+#[test]
+fn podlab_probe_medium_shock() {
+    podlab_elimination_witness(AiDifficulty::Medium, 1);
+}
+
+#[test]
+fn podlab_probe_hard_bolt() {
+    podlab_elimination_witness(AiDifficulty::Hard, 0);
+}
+
+#[test]
+fn podlab_probe_hard_shock() {
+    podlab_elimination_witness(AiDifficulty::Hard, 1);
+}
+
+#[test]
+fn podlab_probe_veryhard_bolt() {
+    podlab_elimination_witness(AiDifficulty::VeryHard, 0);
+}
+
+#[test]
+fn podlab_probe_veryhard_shock() {
+    podlab_elimination_witness(AiDifficulty::VeryHard, 1);
+}

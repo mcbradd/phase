@@ -197,7 +197,16 @@ pub(crate) fn gate_prepared_candidates(
         .collect()
 }
 
+/// CR 601.2 + CR 733.1: an incompletable cast is reversed as recovery, not
+/// selected as a strategic continuation. Keep that escape in fallback_action.
+pub(crate) fn is_strategic_action(action: &GameAction) -> bool {
+    !matches!(action, GameAction::CancelCast)
+}
+
 fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
+    if !is_strategic_action(&ctx.candidate.action) {
+        return GateDecision::Reject;
+    }
     match &ctx.candidate.action {
         GameAction::CastSpell { .. } | GameAction::ActivateAbility { .. } => assess_pre_cast(ctx),
         GameAction::ChooseTarget {
@@ -255,16 +264,6 @@ fn assess_candidate(ctx: &PolicyContext<'_>) -> GateDecision {
                 GateDecision::Allow
             }
         }
-        // CR 601.2: Announcing a spell commits the caster — the rules provide
-        // no strategic rewind. CancelCast exists only as a mechanical escape
-        // when the cast cannot be completed (no legal targets after a
-        // replacement effect, unaffordable cost after a cost-increase static).
-        // Removing it from the strategic pool prevents regret-based cast/cancel
-        // loops — once a ChooseTarget or pay-cost option exists, the AI must
-        // pick one. The genuine-escape cases fall through to
-        // `search::fallback_action`, which emits CancelCast when the scored
-        // pool is empty.
-        GameAction::CancelCast => GateDecision::Reject,
         _ => GateDecision::Allow,
     }
 }
