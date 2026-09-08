@@ -1122,10 +1122,10 @@ fn claws_of_gix_def() -> engine::types::ability::AbilityDefinition {
 /// `[PassPriority]`. So the load-bearing assertion is the precondition — it fails
 /// the moment a Metalcraft/cost regression stops `legal_actions` surfacing the
 /// activation. The `assert_no_fallback_cancel` that follows is a guard, not the
-/// subject: a board the AI passes on cannot dead-end. The sibling mana-first test
-/// is the one that exercises the completion path end to end (measured:
-/// `[ActivateAbility, SelectCards, PassPriority]`), and it carries the positive
-/// assertion.
+/// subject: a board the AI passes on cannot dead-end. The mana-first payment
+/// sibling enters through an issued activation and requires AI payment and
+/// resolution. The calibrated lethal-response sibling separately requires
+/// autonomous activation when gaining life prevents a loss.
 ///
 /// That the AI declines a legal, witnessed Claws activation is a real observation
 /// and is out of scope here; it is disclosed in the commit that added this doc
@@ -1238,28 +1238,15 @@ fn assert_no_fallback_cancel(run: &phase_ai::auto_play::AiActionsRun, what: &str
     );
 }
 
-/// V3 sibling (mana-first, formerly the "no-witness" dead-end): board with
-/// exactly 3 artifacts (Mox + one plain artifact + Claws — itself an artifact),
-/// so EVERY eligible sacrifice would drop the artifact count to 2 → Metalcraft
-/// off. CR 601.2g pays {1} from the Mox on the INTACT 3-artifact board BEFORE the
-/// sacrifice, so the Claws activation is LEGAL and the AI loop completes it
-/// without dead-ending. REVERT-FAILING: reverting the mana-first detour restores
-/// the sacrifice-first ordering, where `can_pay` is rejected (or the activation
-/// dead-ends), so `legal_actions` no longer surfaces the Claws activation — the
-/// `activation_legal_for` precondition below is what fails, and the pending-cost
-/// loop then escapes through `fallback_action`'s `CancelCast`, which
-/// [`assert_no_fallback_cancel`] catches. (That branch used to `debug_assert!`
-/// with the message "AI fallback reached during pending cast …"; that string no
-/// longer exists — the surviving `tracing::error!` reads "AI fallback cancelled
-/// an uncompletable cast".)
-#[test]
-fn scenario_claws_of_gix_mana_first_board_proposes_and_completes() {
-    let mut scenario = GameScenario::new();
-    {
+/// Synthetic colorless Metalcraft source: this fixture isolates generic-mana
+/// payment ordering, rather than Mox Opal's printed choice of mana colors.
+fn mana_first_claws_board(mut scenario: GameScenario) -> (GameRunner, ObjectId, ObjectId) {
+    let mox = {
         let mut mox = scenario.add_creature(P0, "Mox Opal", 0, 0);
         mox.as_artifact();
         mox.with_ability_definition(metalcraft_mox_def());
-    }
+        mox.id()
+    };
     // One plain artifact; with the Mox and the (artifact) Claws this is exactly
     // 3 artifacts. Sacrificing ANY of the three drops the count to 2 → no
     // Metalcraft → the {1} leg would be unpayable AFTER the sacrifice, but the
@@ -1283,41 +1270,281 @@ fn scenario_claws_of_gix_mana_first_board_proposes_and_completes() {
         state.priority_player = P0;
         state.waiting_for = WaitingFor::Priority { player: P0 };
     }
+    (runner, mox, claws)
+}
 
-    // The activation is now legal because the {1} is paid on the intact board.
+fn commit_claws_with_ai(
+    runner: &mut GameRunner,
+    claws: ObjectId,
+    config: &AiConfig,
+) -> Vec<GameEvent> {
+    // CR 601.2g + CR 602.2b: mana is produced on the intact board before
+    // sacrificing an artifact can disable Metalcraft.
     assert!(
         activation_legal_for(runner.state(), claws),
         "mana-first pays {{1}} on the intact 3-artifact board → Claws activation must be legal"
     );
-
-    // Driving the full loop must COMPLETE without escaping through
-    // `fallback_action` — see `assert_no_fallback_cancel`.
+    let issued = engine::ai_support::AiDecisionContract::issue(runner.state(), P0);
+    let activation = issued.candidates.iter().find(|candidate| matches!(
+        candidate.action, GameAction::ActivateAbility { source_id, .. } if source_id == claws
+    )).expect("Claws must have an engine-issued activation").action.clone();
+    let mut events = runner
+        .act(activation)
+        .expect("issued Claws activation applies")
+        .events;
     let ai_players = HashSet::from([P0]);
-    let ai_configs = HashMap::from([(P0, create_config(AiDifficulty::VeryHard, Platform::Native))]);
+    let ai_configs = HashMap::from([(P0, config.clone())]);
     let mut ai_rng = SmallRng::seed_from_u64(19057);
     let ai_session = phase_ai::session::AiSession::arc_from_game(runner.state());
-    let results = run_ai_actions(
+    let results = run_ai_actions_bounded(
         runner.state_mut(),
         &ai_players,
         &ai_configs,
         &mut ai_rng,
         &ai_session,
+        16,
     );
     assert_no_fallback_cancel(&results, "mana-first board must not dead-end the AI loop");
-    // Positive half: "completes" must mean the activation actually happened, not
-    // merely that nothing cancelled. Without it the test would also pass on a board
-    // the AI simply passes priority on — which is what the witness sibling does.
-    assert!(
-        results
-            .results
+    events.extend(results.results.into_iter().flat_map(|result| result.events));
+    events
+}
+
+fn assert_claws_payment(
+    state: &engine::types::game_state::GameState,
+    events: &[GameEvent],
+    mox: ObjectId,
+    claws: ObjectId,
+) {
+    use engine::types::zones::Zone;
+    let mana = events.iter().position(|event| matches!(event,
+        GameEvent::ManaAdded { player_id, source_id, .. } if *player_id == P0 && *source_id == mox
+    )).expect("the Metalcraft source must actually produce mana");
+    let sacrifices: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            GameEvent::PermanentSacrificed {
+                player_id,
+                object_id,
+            } if *player_id == P0 => Some((index, *object_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sacrifices.len(), 1, "one permanent pays the Claws cost");
+    // CR 601.2g + CR 602.2b: mana production precedes sacrifice payment.
+    assert!(mana < sacrifices[0].0);
+    // CR 701.21a: the sacrificed permanent moves to its owner's graveyard.
+    assert_eq!(state.objects[&sacrifices[0].1].zone, Zone::Graveyard);
+    assert_eq!(
+        state
+            .battlefield
             .iter()
-            .any(|r| matches!(r.action, GameAction::ActivateAbility { .. })),
-        "mana-first board must ACTIVATE the Claws (actions: {:?})",
-        results
-            .results
-            .iter()
-            .map(|r| &r.action)
-            .collect::<Vec<_>>(),
+            .filter(|id| {
+                let object = &state.objects[id];
+                object.controller == P0
+                    && object.card_types.core_types.contains(&CoreType::Artifact)
+            })
+            .count(),
+        2
+    );
+    assert!(state.players[0].mana_pool.mana.is_empty());
+    assert!(events.iter().any(|event| matches!(event,
+        GameEvent::AbilityActivated { player_id, source_id, .. } if *player_id == P0 && *source_id == claws
+    )));
+    assert_eq!(
+        state
+            .stack
+            .back()
+            .expect("paid Claws remains on stack")
+            .source_id,
+        claws
+    );
+    if state.objects[&mox].zone == Zone::Battlefield {
+        let mut probe = state.clone();
+        probe.objects.get_mut(&mox).unwrap().tapped = false;
+        let object = &probe.objects[&mox];
+        assert!(
+            !object.abilities.iter().enumerate().any(|(index, ability)| {
+                engine::game::mana_abilities::is_mana_ability(ability)
+                    && engine::game::mana_abilities::can_activate_mana_ability_now(
+                        &probe, P0, mox, index, ability,
+                    )
+            }),
+            "the surviving untapped source must lose Metalcraft"
+        );
+    }
+}
+
+/// Payment correctness must not require voluntarily sacrificing material at
+/// 20 life for one life. Enter through an issued root, then require actual AI
+/// payment completion; the separate lethal-response test covers root selection.
+#[test]
+fn scenario_claws_of_gix_mana_first_payment_completes_after_issued_activation() {
+    let (mut runner, mox, claws) = mana_first_claws_board(GameScenario::new());
+    let config = create_config(AiDifficulty::VeryHard, Platform::Native).into_measurement(19057);
+    let events = commit_claws_with_ai(&mut runner, claws, &config);
+    assert_eq!(runner.state().stack.len(), 1);
+    assert_claws_payment(runner.state(), &events, mox, claws);
+    runner.resolve_top();
+    // CR 119.3: resolving Claws increases its controller's life by exactly one.
+    assert_eq!(runner.state().players[0].life, 21);
+    assert!(runner.state().stack.is_empty());
+    assert!(runner
+        .state()
+        .players
+        .iter()
+        .all(|player| !player.is_eliminated));
+}
+
+#[test]
+fn scenario_claws_of_gix_mana_first_response_prevents_lethal_damage() {
+    use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaUnit};
+    use engine::types::zones::Zone;
+    const SEED: u64 = 19057;
+    let mut scenario = GameScenario::new_n_player(2, SEED);
+    scenario.with_life(P0, 3);
+    for player in [P0, P1] {
+        scenario.with_library_top(player, &["Library placeholder"; 8]);
+    }
+    let mountain = scenario.add_basic_land(P1, ManaColor::Red);
+    scenario.with_mana_pool(
+        P1,
+        vec![ManaUnit::new(ManaType::Red, mountain, false, vec![])],
+    );
+    // MTGJSON 5.3.0+20260905: Lightning Bolt is an instant costing {R}.
+    let bolt = scenario
+        .add_spell_to_hand_from_oracle(
+            P1,
+            "Lightning Bolt",
+            true,
+            "Lightning Bolt deals 3 damage to any target.",
+        )
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Red],
+            generic: 0,
+        })
+        .id();
+    let (mut runner, mox, claws) = mana_first_claws_board(scenario);
+    {
+        let state = runner.state_mut();
+        state.turn_number = 2;
+        state.active_player = P1;
+        state.priority_player = P1;
+        state.waiting_for = WaitingFor::Priority { player: P1 };
+        state.objects.get_mut(&mountain).unwrap().tapped = true;
+    }
+    {
+        let committed = runner.cast(bolt).target_player(P0).commit();
+        assert_eq!(committed.state().stack.len(), 1);
+        assert_eq!(committed.state().stack[0].source_id, bolt);
+        assert_eq!(
+            committed.state().stack[0].ability().unwrap().targets,
+            vec![TargetRef::Player(P0)]
+        );
+        assert!(committed.state().players[1].mana_pool.mana.is_empty());
+    }
+    assert!(matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == P1));
+    runner
+        .act(GameAction::PassPriority)
+        .expect("Bolt's caster yields priority");
+    assert!(matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == P0));
+    let initial = runner.state().clone();
+    let config = create_config(AiDifficulty::VeryHard, Platform::Native).into_measurement(SEED);
+
+    // CR 117.4 + CR 120.3a + CR 704.5a: passing resolves the pending three
+    // damage, and the player at three life loses. This is the shared snapshot.
+    let mut loss = GameRunner::from_state(initial.clone());
+    loss.resolve_top();
+    assert_eq!(loss.state().players[0].life, 0);
+    assert!(loss.state().players[0].is_eliminated);
+    assert_eq!(loss.state().objects[&bolt].zone, Zone::Graveyard);
+
+    let mut saved = GameRunner::from_state(initial.clone());
+    let calibration_events = commit_claws_with_ai(&mut saved, claws, &config);
+    assert_eq!(saved.state().stack.len(), 2);
+    assert_claws_payment(saved.state(), &calibration_events, mox, claws);
+    saved.resolve_top();
+    // CR 119.3: Claws gains one life before the pending Bolt resolves.
+    assert_eq!(saved.state().players[0].life, 4);
+    assert_eq!(saved.state().stack.len(), 1);
+    assert_eq!(saved.state().stack[0].source_id, bolt);
+    saved.resolve_top();
+    assert_eq!(saved.state().players[0].life, 1);
+    assert!(saved
+        .state()
+        .players
+        .iter()
+        .all(|player| !player.is_eliminated));
+    assert!(saved.state().stack.is_empty());
+    assert_eq!(saved.state().objects[&bolt].zone, Zone::Graveyard);
+
+    let session = phase_ai::session::AiSession::arc_from_game(&initial);
+    let mut rng = SmallRng::seed_from_u64(SEED);
+    let mut actions = Vec::new();
+    let mut events = Vec::new();
+    let mut paid_state = None;
+    for _ in 0..32 {
+        if (runner.state().objects[&bolt].zone == Zone::Graveyard
+            && runner.state().stack.is_empty())
+            || matches!(runner.state().waiting_for, WaitingFor::GameOver { .. })
+        {
+            break;
+        }
+        let actor = runner
+            .state()
+            .waiting_for
+            .acting_player()
+            .expect("single actor in this response");
+        let action = if actor == P1 {
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::Priority { .. }
+            ));
+            GameAction::PassPriority
+        } else {
+            phase_ai::choose_action_with_session(runner.state(), P0, &config, &mut rng, &session)
+                .expect("AI must choose a response or payment continuation")
+        };
+        let issued = engine::ai_support::AiDecisionContract::issue(runner.state(), actor);
+        assert!(issued.contains_action(runner.state(), &action));
+        assert!(
+            !matches!(action, GameAction::CancelCast),
+            "response must not cancel: {actions:?}"
+        );
+        actions.push(action.clone());
+        events.extend(
+            runner
+                .act(action)
+                .expect("issued response action applies")
+                .events,
+        );
+        if paid_state.is_none()
+            && runner
+                .state()
+                .stack
+                .back()
+                .is_some_and(|entry| entry.source_id == claws)
+        {
+            paid_state = Some(runner.state().clone());
+        }
+    }
+    assert_eq!(
+        runner.state().players[0].life,
+        1,
+        "AI must save the exposed player: {actions:?}"
+    );
+    assert!(runner
+        .state()
+        .players
+        .iter()
+        .all(|player| !player.is_eliminated));
+    assert_eq!(runner.state().objects[&bolt].zone, Zone::Graveyard);
+    assert!(runner.state().stack.is_empty());
+    assert_claws_payment(
+        &paid_state.expect("AI must actually commit Claws"),
+        &events,
+        mox,
+        claws,
     );
 }
 
