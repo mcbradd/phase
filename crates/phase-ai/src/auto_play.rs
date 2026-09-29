@@ -14,6 +14,7 @@ use rand::Rng;
 use std::sync::Arc;
 
 use crate::config::AiConfig;
+use crate::panic_capture::{PanicCapture, Stage};
 use crate::search::choose_action_with_session;
 use crate::session::AiSession;
 
@@ -265,7 +266,11 @@ fn run_ai_actions_with_limit(
             }
         };
 
+        let mut capture = PanicCapture::begin(state, config, semantic_owner, actor);
         let contract = AiDecisionContract::issue(state, semantic_owner);
+        if let Some(capture) = &mut capture {
+            capture.stage = Stage::Selection;
+        }
         let action = match choose_action_with_session(state, semantic_owner, config, rng, session) {
             Some(a) => a,
             None => {
@@ -283,6 +288,10 @@ fn run_ai_actions_with_limit(
         // Everything it rejects belongs on the ordinary `apply_interaction`
         // boundary — including a payment finalize, which the reducer routes to
         // `finalize_mana_payment` (CR 601.2h).
+        if let Some(capture) = &mut capture {
+            capture.stage = Stage::ValidationRouter;
+            capture.action = Some(action.clone());
+        }
         let is_stack_recheck_pass = verified_ai_stack_pass_player(state, &action).is_some();
         // Note the coupling: narrowing the classification above also brings a
         // payment finalize back under `contract.permits`, which it bypassed
@@ -313,11 +322,17 @@ fn run_ai_actions_with_limit(
         // The decision owner and authenticated AI actor are intentionally
         // separate: control effects can make one player submit another
         // player's pending choice.
+        if let Some(capture) = &mut capture {
+            capture.stage = Stage::Application;
+        }
         let applied = if is_stack_recheck_pass {
             apply_verified_ai_priority_pass(state, actor, &contract, action.clone())
         } else {
             apply_interaction(state, actor, semantic_owner, action.clone())
         };
+        // The issued application returned: later result packaging is outside
+        // this diagnostic boundary and must not be reported as an apply panic.
+        drop(capture);
         match applied {
             Ok(result) => {
                 results.push(AiActionResult {

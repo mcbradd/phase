@@ -1764,6 +1764,7 @@ mod arm_the_cathars_conjunct_anaphor_p6;
 mod context_ref_slot_hygiene;
 mod controls_commander_statics;
 mod declared_target_damage_source;
+mod determined_iteration_delayed_resolution;
 mod dismantle;
 mod ebondeath_not_named_died_condition;
 mod event_deadline_duration;
